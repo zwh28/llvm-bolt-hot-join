@@ -1,0 +1,6 @@
+BOLT-REFINE: no-gain candidates=4 score=6.250926e+04->6.250926e+04 main
+BOLT-REFINE: accepted candidates=20 score=8.427491e+06->8.427491e+06 parse_string/1(*2)
+BOLT-REFINE: no-gain candidates=10 score=4.857404e+05->4.857404e+05 get_object_item/1(*2)
+BOLT-REFINE: accepted candidates=38 score=5.681644e+05->5.698975e+05 cJSON_Delete
+BOLT-REFINE: no-gain candidates=54 score=2.592177e+06->2.592177e+06 parse_value/1(*2)
+BOLT-REFINE: low-count candidates=0 score=0.000000e+00->0.000000e+00 cJSON_ParseWithLengthOpts

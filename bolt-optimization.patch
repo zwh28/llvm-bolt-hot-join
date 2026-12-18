@@ -1,0 +1,264 @@
+diff --git a/bolt/lib/Passes/ReorderAlgorithm.cpp b/bolt/lib/Passes/ReorderAlgorithm.cpp
+index eb6cfab..d4d06bb 100644
+--- a/bolt/lib/Passes/ReorderAlgorithm.cpp
++++ b/bolt/lib/Passes/ReorderAlgorithm.cpp
+@@ -16,6 +16,8 @@
+ #include "bolt/Core/BinaryFunction.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Transforms/Utils/CodeLayout.h"
++#include <cmath>
++#include <mutex>
+ #include <queue>
+ #include <random>
+ #include <stack>
+@@ -31,6 +33,16 @@ namespace opts {
+ extern cl::OptionCategory BoltOptCategory;
+ extern cl::opt<bool> NoThreads;
+ 
++static cl::opt<bool> EnableExtTSPRefinement(
++    "enable-exttsp-refinement",
++    cl::desc("Refine hot joins after ExtTSP layout on x86"),
++    cl::init(false), cl::cat(BoltOptCategory));
++
++static cl::opt<bool> PrintExtTSPRefinement(
++    "print-exttsp-refinement",
++    cl::desc("Report per-function hot join refinement decisions"),
++    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
++
+ static cl::opt<unsigned> ColdThreshold(
+     "cold-threshold",
+     cl::desc("tenths of percents of main entry frequency to use as a "
+@@ -501,6 +513,139 @@ void TSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
+       Order.push_back(BB);
+ }
+ 
++// Search for a missed fall-through into a hot join after chain merging.
++// Every candidate is compared with the original complete layout. Moving
++// the old suffix of a join can expose another useful fall-through.
++static void refineHotJoins(BinaryFunction &BF, std::vector<uint64_t> &Order,
++                           ArrayRef<uint64_t> Sizes, ArrayRef<uint64_t> Counts,
++                           ArrayRef<codelayout::EdgeCount> Edges) {
++  const size_t N = Order.size();
++  unsigned Tried = 0;
++  auto Report = [&](StringRef Reason, double Before = 0, double After = 0) {
++    if (!opts::PrintExtTSPRefinement)
++      return;
++    static std::mutex LogMutex;
++    std::lock_guard<std::mutex> Guard(LogMutex);
++    BF.getBinaryContext().outs()
++        << "BOLT-REFINE: " << Reason << " candidates=" << Tried
++        << " score=" << Before << "->" << After << " " << BF.getPrintName()
++        << '\n';
++  };
++  if (!BF.getBinaryContext().isX86() || !BF.isSimple() || BF.isMultiEntry() ||
++      BF.hasEHRanges() || BF.hasJumpTables() || BF.isSplit() || N > 192 ||
++      Edges.size() > 2 * N || Order.front() != 0) {
++    Report("unsupported");
++    return;
++  }
++  if (*llvm::max_element(Counts) < 1000) {
++    Report("low-count");
++    return;
++  }
++
++  SmallVector<unsigned, 128> Incoming(N, 0);
++  for (const auto &E : Edges)
++    if (E.src != E.dst && E.count)
++      ++Incoming[E.dst];
++
++  // For an unsplit x86 function fixBranches emits an extra JMP when
++  // neither successor follows. The last edge is the false successor
++  // (or the only successor), and carries that JMP's estimated traffic.
++  SmallVector<uint64_t, 128> JumpTraffic(N, 0);
++  SmallVector<unsigned, 128> Degree(N, 0);
++  for (const auto &E : Edges) {
++    JumpTraffic[E.src] = E.count;
++    if (++Degree[E.src] > 2) {
++      Report("unsupported");
++      return;
++    }
++  }
++  struct LayoutStats {
++    unsigned Adjacent = 0;
++    double Dynamic = 0;
++    double Saved = 0;
++  };
++
++  // The number of non-adjacent CFG edges is a proxy for branch count.
++  // Require both non-increasing static cost and more dynamic fall-throughs.
++  auto FallThroughs = [&](ArrayRef<uint64_t> Layout) {
++    SmallVector<unsigned, 128> Pos(N, 0);
++    for (unsigned I = 0; I < N; ++I)
++      Pos[Layout[I]] = I;
++    LayoutStats Stats;
++    for (const auto &E : Edges) {
++      if (Pos[E.src] + 1 == Pos[E.dst]) {
++        ++Stats.Adjacent;
++        Stats.Dynamic += E.count;
++        Stats.Saved += JumpTraffic[E.src];
++      }
++    }
++    return Stats;
++  };
++
++  const auto BaseFT = FallThroughs(Order);
++  const double BaseScore = codelayout::calcExtTspScore(Order, Sizes, Edges);
++  double BestScore = BaseScore;
++  std::vector<uint64_t> Best;
++  // Prefer improvements in the full score. A small gain may be useful
++  // inside a hot loop if a static branch is eliminated as well.
++  double BestSaved = BaseFT.Saved;
++  auto Consider = [&](std::vector<uint64_t> Trial) {
++    ++Tried;
++    const auto FT = FallThroughs(Trial);
++    if (FT.Adjacent < BaseFT.Adjacent || FT.Dynamic < BaseFT.Dynamic)
++      return;
++    double Score = codelayout::calcExtTspScore(Trial, Sizes, Edges);
++    // Break numerical ties only when fewer explicit jumps execute.
++    const double Eps = 1e-12 * BaseScore;
++    const bool Tie = std::abs(Score - BaseScore) <= Eps &&
++                     FT.Saved >= BaseFT.Saved + 1000;
++    const bool Gain = Score > BaseScore + Eps &&
++                      FT.Dynamic > BaseFT.Dynamic &&
++                      (Score >= BaseScore * 1.01 ||
++                       FT.Adjacent > BaseFT.Adjacent);
++    if ((!Gain && !Tie) || Score < BestScore - Eps ||
++        (Score <= BestScore + Eps && FT.Saved <= BestSaved))
++      return;
++    BestScore = Score;
++    BestSaved = FT.Saved;
++    Best = std::move(Trial);
++  };
++
++  // Moving the predecessor instead of the join preserves the join's
++  // downstream chain. Never move the entry or the insertion anchor.
++  for (const auto &E : Edges) {
++    if (!E.dst || E.src == E.dst || Incoming[E.dst] < 2 ||
++        E.count < std::max<uint64_t>(100, Counts.front() / 10))
++      continue;
++    auto Src = llvm::find(Order, E.src);
++    auto Dst = llvm::find(Order, E.dst);
++    if (Src + 1 == Dst)
++      continue;
++    for (int Len = 1; Len <= 8; ++Len) {
++      if (Order.end() - Dst >= Len && (Src < Dst || Src >= Dst + Len)) {
++        auto Trial = Order;
++        auto First = Trial.begin() + (Dst - Order.begin());
++        Trial.erase(First, First + Len);
++        Trial.insert(llvm::find(Trial, E.src) + 1, Dst, Dst + Len);
++        Consider(std::move(Trial));
++      }
++      if (Src - Order.begin() >= Len && (Dst > Src || Dst <= Src - Len)) {
++        auto Trial = Order;
++        auto End = Trial.begin() + (Src - Order.begin()) + 1;
++        Trial.erase(End - Len, End);
++        Trial.insert(llvm::find(Trial, E.dst), Src + 1 - Len, Src + 1);
++        Consider(std::move(Trial));
++      }
++    }
++  }
++  if (Best.empty()) {
++    Report(Tried ? "no-gain" : "no-join", BaseScore, BaseScore);
++    return;
++  }
++  Order.swap(Best);
++  Report("accepted", BaseScore, BestScore);
++}
++
+ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
+                                                 BasicBlockOrder &Order) const {
+   if (BF.getLayout().block_empty())
+@@ -550,6 +695,8 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
+   // Run the layout algorithm
+   auto Result =
+       codelayout::computeExtTspLayout(BlockSizes, BlockCounts, JumpCounts);
++  if (opts::EnableExtTSPRefinement)
++    refineHotJoins(BF, Result, BlockSizes, BlockCounts, JumpCounts);
+   Order.reserve(BF.getLayout().block_size());
+   for (uint64_t R : Result)
+     Order.push_back(OrigOrder[R]);
+diff --git a/bolt/test/X86/exttsp-refinement.s b/bolt/test/X86/exttsp-refinement.s
+new file mode 100644
+index 0000000..ba728b6
+--- /dev/null
++++ b/bolt/test/X86/exttsp-refinement.s
+@@ -0,0 +1,79 @@
++## Move [12, 13] after 11 to expose two fall-throughs.
++# REQUIRES: system-linux
++# RUN: split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-unknown %t/join.s -o %t.o
++# RUN: %clang %cflags %t.o -o %t.exe -Wl,-q,-e,dispatch -nostdlib
++# RUN: llvm-bolt %t.exe --reorder-blocks=ext-tsp --data=%t/data -o %t.base \
++# RUN:   --print-exttsp-refinement 2>&1 | FileCheck %s --check-prefix=OFF
++# RUN: llvm-bolt %t.exe --reorder-blocks=ext-tsp --data=%t/data -o %t.on \
++# RUN:   --enable-exttsp-refinement --print-exttsp-refinement 2>&1 | FileCheck %s
++# RUN: llvm-objdump -d %t.on | FileCheck %s --check-prefix=ORDER
++# RUN: llvm-bolt %t.exe --reorder-blocks=ext-tsp -o %t.empty \
++# RUN:   --enable-exttsp-refinement --print-exttsp-refinement 2>&1 | FileCheck %s --check-prefix=OFF
++# OFF: BOLT-INFO:
++# OFF-NOT: BOLT-REFINE:
++# CHECK: BOLT-REFINE: accepted candidates={{[0-9]+}} score={{.*}} dispatch
++# ORDER-LABEL: <dispatch>:
++# ORDER: addl {{.*(0xc|12)}}, %eax
++# ORDER-NOT: jmp
++# ORDER: addl {{.*(0xd|13)}}, %eax
++# ORDER-NEXT: {{.*}}ret
++
++#--- join.s
++.text
++.globl dispatch
++.type dispatch,@function
++dispatch:
++  movl %edi,%eax
++.macro node num, dest
++.Lb\num:
++  addl $(\num+1), %eax
++  testl $(1<<\num),%edi
++  jne .Lb\dest
++.endm
++  node 0,10
++  node 1,12
++  node 2,4
++  node 3,10
++  node 4,13
++  node 5,9
++  node 6,10
++  node 7,10
++  node 8,12
++  node 9,11
++  node 10,13
++  node 11,13
++.Lb12:
++  addl $13,%eax
++.Lb13:
++  ret
++.size dispatch,.-dispatch
++.section .note.GNU-stack,"",@progbits
++
++#--- data
++0 [unknown] 0 1 dispatch 0 0 65536
++1 dispatch b 1 dispatch 70 0 28436
++1 dispatch b 1 dispatch d 0 37100
++1 dispatch 16 1 dispatch 86 0 20660
++1 dispatch 16 1 dispatch 18 0 16440
++1 dispatch 21 1 dispatch 2e 0 13440
++1 dispatch 21 1 dispatch 23 0 3000
++1 dispatch 2c 1 dispatch 70 0 916
++1 dispatch 2c 1 dispatch 2e 0 2084
++1 dispatch 37 1 dispatch 89 0 5568
++1 dispatch 37 1 dispatch 39 0 9956
++1 dispatch 42 1 dispatch 65 0 9384
++1 dispatch 42 1 dispatch 44 0 572
++1 dispatch 4d 1 dispatch 70 0 492
++1 dispatch 4d 1 dispatch 4f 0 80
++1 dispatch 58 1 dispatch 70 0 12
++1 dispatch 58 1 dispatch 5a 0 68
++1 dispatch 63 1 dispatch 86 0 4
++1 dispatch 63 1 dispatch 65 0 64
++1 dispatch 6e 1 dispatch 7b 0 7668
++1 dispatch 6e 1 dispatch 70 0 1780
++1 dispatch 79 1 dispatch 89 0 6200
++1 dispatch 79 1 dispatch 7b 0 25436
++1 dispatch 84 1 dispatch 89 0 14784
++1 dispatch 84 1 dispatch 86 0 18320
++1 dispatch 86 1 dispatch 89 0 38984
