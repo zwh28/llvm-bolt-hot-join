@@ -1,0 +1,4 @@
+target,group,functions
+cmark,D,houdini_unescape_ent/1
+xmlwf,D,sip24_final/1
+lua,D,

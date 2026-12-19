@@ -1,5 +1,5 @@
 diff --git a/bolt/lib/Passes/ReorderAlgorithm.cpp b/bolt/lib/Passes/ReorderAlgorithm.cpp
-index eb6cfab..d4d06bb 100644
+index eb6cfab..de09f54 100644
 --- a/bolt/lib/Passes/ReorderAlgorithm.cpp
 +++ b/bolt/lib/Passes/ReorderAlgorithm.cpp
 @@ -16,6 +16,8 @@
@@ -11,7 +11,7 @@ index eb6cfab..d4d06bb 100644
  #include <queue>
  #include <random>
  #include <stack>
-@@ -31,6 +33,16 @@ namespace opts {
+@@ -31,6 +33,33 @@ namespace opts {
  extern cl::OptionCategory BoltOptCategory;
  extern cl::opt<bool> NoThreads;
  
@@ -25,10 +25,27 @@ index eb6cfab..d4d06bb 100644
 +    cl::desc("Report per-function hot join refinement decisions"),
 +    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
 +
++// Controls for reproducible, single-factor experiments. These are only
++// consulted by the opt-in post-layout search.
++static cl::opt<std::string> RefineOnly(
++    "exttsp-refine-only",
++    cl::desc("Restrict refinement to one exact BOLT function name"),
++    cl::init(""), cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<bool> RefineNoTies(
++    "exttsp-refine-no-ties",
++    cl::desc("Disable tie breaking by estimated jump traffic"),
++    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<bool> RefineTargetOnly(
++    "exttsp-refine-target-only",
++    cl::desc("Move only target chains during refinement"),
++    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
++
  static cl::opt<unsigned> ColdThreshold(
      "cold-threshold",
      cl::desc("tenths of percents of main entry frequency to use as a "
-@@ -501,6 +513,139 @@ void TSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
+@@ -501,6 +530,144 @@ void TSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
        Order.push_back(BB);
  }
  
@@ -50,6 +67,10 @@ index eb6cfab..d4d06bb 100644
 +        << " score=" << Before << "->" << After << " " << BF.getPrintName()
 +        << '\n';
 +  };
++  if (!opts::RefineOnly.empty() && BF.getOneName() != opts::RefineOnly) {
++    Report("filtered");
++    return;
++  }
 +  if (!BF.getBinaryContext().isX86() || !BF.isSimple() || BF.isMultiEntry() ||
 +      BF.hasEHRanges() || BF.hasJumpTables() || BF.isSplit() || N > 192 ||
 +      Edges.size() > 2 * N || Order.front() != 0) {
@@ -85,7 +106,7 @@ index eb6cfab..d4d06bb 100644
 +  };
 +
 +  // The number of non-adjacent CFG edges is a proxy for branch count.
-+  // Require both non-increasing static cost and more dynamic fall-throughs.
++  // Preserve static and dynamic fall-throughs even in the tie case.
 +  auto FallThroughs = [&](ArrayRef<uint64_t> Layout) {
 +    SmallVector<unsigned, 128> Pos(N, 0);
 +    for (unsigned I = 0; I < N; ++I)
@@ -116,7 +137,7 @@ index eb6cfab..d4d06bb 100644
 +    double Score = codelayout::calcExtTspScore(Trial, Sizes, Edges);
 +    // Break numerical ties only when fewer explicit jumps execute.
 +    const double Eps = 1e-12 * BaseScore;
-+    const bool Tie = std::abs(Score - BaseScore) <= Eps &&
++    const bool Tie = !opts::RefineNoTies && std::abs(Score - BaseScore) <= Eps &&
 +                     FT.Saved >= BaseFT.Saved + 1000;
 +    const bool Gain = Score > BaseScore + Eps &&
 +                      FT.Dynamic > BaseFT.Dynamic &&
@@ -148,7 +169,8 @@ index eb6cfab..d4d06bb 100644
 +        Trial.insert(llvm::find(Trial, E.src) + 1, Dst, Dst + Len);
 +        Consider(std::move(Trial));
 +      }
-+      if (Src - Order.begin() >= Len && (Dst > Src || Dst <= Src - Len)) {
++      if (!opts::RefineTargetOnly && Src - Order.begin() >= Len &&
++          (Dst > Src || Dst <= Src - Len)) {
 +        auto Trial = Order;
 +        auto End = Trial.begin() + (Src - Order.begin()) + 1;
 +        Trial.erase(End - Len, End);
@@ -168,7 +190,7 @@ index eb6cfab..d4d06bb 100644
  void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
                                                  BasicBlockOrder &Order) const {
    if (BF.getLayout().block_empty())
-@@ -550,6 +695,8 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
+@@ -550,6 +717,8 @@ void ExtTSPReorderAlgorithm::reorderBasicBlocks(BinaryFunction &BF,
    // Run the layout algorithm
    auto Result =
        codelayout::computeExtTspLayout(BlockSizes, BlockCounts, JumpCounts);
@@ -179,10 +201,10 @@ index eb6cfab..d4d06bb 100644
      Order.push_back(OrigOrder[R]);
 diff --git a/bolt/test/X86/exttsp-refinement.s b/bolt/test/X86/exttsp-refinement.s
 new file mode 100644
-index 0000000..ba728b6
+index 0000000..9a4f610
 --- /dev/null
 +++ b/bolt/test/X86/exttsp-refinement.s
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,88 @@
 +## Move [12, 13] after 11 to expose two fall-throughs.
 +# REQUIRES: system-linux
 +# RUN: split-file %s %t
@@ -195,6 +217,15 @@ index 0000000..ba728b6
 +# RUN: llvm-objdump -d %t.on | FileCheck %s --check-prefix=ORDER
 +# RUN: llvm-bolt %t.exe --reorder-blocks=ext-tsp -o %t.empty \
 +# RUN:   --enable-exttsp-refinement --print-exttsp-refinement 2>&1 | FileCheck %s --check-prefix=OFF
++# RUN: llvm-bolt %t.exe --reorder-blocks=ext-tsp --data=%t/data -o %t.filter \
++# RUN:   --enable-exttsp-refinement --exttsp-refine-only=other \
++# RUN:   --print-exttsp-refinement 2>&1 | FileCheck %s --check-prefix=FILTER
++# RUN: llvm-bolt %t.exe --reorder-blocks=ext-tsp --data=%t/data -o %t.match \
++# RUN:   --enable-exttsp-refinement --exttsp-refine-only=dispatch \
++# RUN:   --exttsp-refine-no-ties --exttsp-refine-target-only \
++# RUN:   --print-exttsp-refinement 2>&1 | FileCheck %s
++# FILTER: BOLT-REFINE: filtered candidates=0 {{.*}}dispatch
++# FILTER-NOT: BOLT-REFINE: accepted
 +# OFF: BOLT-INFO:
 +# OFF-NOT: BOLT-REFINE:
 +# CHECK: BOLT-REFINE: accepted candidates={{[0-9]+}} score={{.*}} dispatch

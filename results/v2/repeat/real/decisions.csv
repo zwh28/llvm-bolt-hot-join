@@ -1,0 +1,14 @@
+target,group,functions
+check,D,parse_string/1 cJSON_Delete
+check,P,parse_string/1
+check,F,cJSON_Delete
+check,N,cJSON_Delete
+check,T,parse_string/1 cJSON_Delete
+bzip,D,mainSort/1
+gzip,D,crc32_z
+zheap,D,pqdownheap/1
+sqlcli,D,sqlite3GetToken/1 sqlite3_db_config sqlite3_complete
+json,D,parse_string/1
+cmark,D,houdini_unescape_ent/1
+xmlwf,D,sip24_final/1
+lua,D,

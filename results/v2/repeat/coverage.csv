@@ -1,0 +1,5 @@
+target,visited,candidates,accepted,unsupported,low-count,no-join,no-gain
+join,2,60,1,0,0,0,1
+tiny,1,16,0,0,0,0,1
+sqlite,260,24,0,34,203,20,3
+zstd,44,251,0,6,28,1,9

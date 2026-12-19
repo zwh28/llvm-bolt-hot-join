@@ -1,0 +1,11 @@
+llvm-lit: /work/source/3bd152ddbb6df45e0e07d6c9e9eb1573dcfd3dc6/llvm/utils/lit/lit/llvm/config.py:572: note: using clang: /work/build/3bd152ddbb6df45e0e07d6c9e9eb1573dcfd3dc6/bin/clang
+llvm-lit: /work/source/3bd152ddbb6df45e0e07d6c9e9eb1573dcfd3dc6/llvm/utils/lit/lit/llvm/config.py:572: note: using ld.lld: /work/build/3bd152ddbb6df45e0e07d6c9e9eb1573dcfd3dc6/bin/ld.lld
+-- Testing: 381 tests, 6 workers --
+Testing:  0.. 10.. 20.. 30.. 40.. 50.. 60.. 70.. 80.. 90.. 
+
+Testing Time: 3.57s
+
+Total Discovered Tests: 381
+  Unsupported      :   2 (0.52%)
+  Passed           : 378 (99.21%)
+  Expectedly Failed:   1 (0.26%)

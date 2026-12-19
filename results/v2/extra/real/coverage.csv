@@ -1,0 +1,4 @@
+target,visited,candidates,accepted,unsupported,low-count,no-join,no-gain
+cmark,35,797,1,6,1,12,15
+xmlwf,31,289,1,4,13,5,8
+lua,105,318,0,2,68,23,12

@@ -1,0 +1,6 @@
+PASS empty identical text and output
+BOLT-REFINE: low-count candidates=0 score=0.000000e+00->0.000000e+00 dispatch
+PASS low identical text and output
+45700662
+BOLT-REFINE: unsupported candidates=0 score=0.000000e+00->0.000000e+00 _Z7guardedi
+PASS exception path
